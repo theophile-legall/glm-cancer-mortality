@@ -1,0 +1,253 @@
+---
+title: "Modelling US County Cancer Mortality: Gaussian Linear Model vs Gamma GLM"
+author: "Virgile Paillet, Lucas Tonet, Théophile Le Gall, Simon Sananes"
+date: "M1 project — Generalized Linear Models — January 2023"
+output:
+  github_document:
+    toc: true
+    fig_width: 8
+    fig_height: 5
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, dpi = 110)
+library(MASS)
+library(car)
+library(corrplot)
+library(knitr)
+
+rmse <- function(pred, y) sqrt(mean((pred - y)^2))
+```
+
+**Goal.** We predict the age-adjusted cancer death rate (`TARGET_deathRate`, deaths per 100,000) in US counties from 30 socio-economic and demographic covariates. We compare two models:
+
+1. a standard **Gaussian linear model**,
+2. a **Gamma GLM**, motivated by the positive and right-skewed response.
+
+For each model family, we diagnose the assumptions, select variables (stepwise AIC, type I and type II ANOVA, nested-model tests), study influential points, and compare out-of-sample prediction error.
+
+# 1. Data
+
+The dataset covers `r nrow(read.csv("data/cancer_reg.csv"))` US counties ("OLS Regression Challenge", aggregated from the American Community Survey, clinicaltrials.gov and cancer.gov). We use a random 80/20 train/test split with a fixed seed.
+
+```{r data}
+raw <- read.csv("data/cancer_reg.csv")
+rownames(raw) <- raw$Geography     # county name, kept as an identifier only
+
+# Three columns have many missing values and are dropped
+na_share <- colMeans(is.na(raw))
+round(na_share[na_share > 0], 2)
+cancer <- raw[, !(names(raw) %in% c("Geography", names(na_share)[na_share > 0]))]
+
+# binnedInc is a decile of median income, given as an interval string -> ordinal rank 1..10
+lower <- as.numeric(sub("[\\[(]([0-9.]+),.*", "\\1", cancer$binnedInc))
+cancer$binnedInc <- as.numeric(factor(lower, levels = sort(unique(lower))))
+
+set.seed(2023)
+train_idx <- sample(nrow(cancer), floor(0.8 * nrow(cancer)))
+train <- cancer[train_idx, ]
+test  <- cancer[-train_idx, ]
+c(train = nrow(train), test = nrow(test), covariates = ncol(train) - 1)
+```
+
+The response is strictly positive and right-skewed. A Gaussian model is a reasonable first approximation, but a Gamma model is the more natural candidate:
+
+```{r hist}
+hist(train$TARGET_deathRate, breaks = 60, col = "grey80", border = "white",
+     main = "Cancer death rate (train set)", xlab = "deaths per 100,000")
+```
+
+# 2. Gaussian linear model
+
+## 2.1 Full model and diagnostics
+
+Many covariates are strongly correlated. Examples:
+
+- `avgDeathsPerYear` and `popEst2015` (correlation ≈ 1);
+- `medIncome`, `binnedInc`, `povertyPercent` and the insurance-coverage variables;
+- `MedianAgeMale` and `MedianAgeFemale`;
+- `PctWhite`, `PctBlack` and `PctMarriedHouseholds`.
+
+This multicollinearity is a first motivation for variable selection.
+
+```{r corrplot, fig.width=9, fig.height=9}
+corrplot(cor(train), method = "ellipse", type = "upper", tl.cex = 0.6, tl.col = "black")
+```
+
+```{r lm-full}
+lm_full <- lm(TARGET_deathRate ~ ., data = train)
+par(mfrow = c(2, 2)); plot(lm_full); par(mfrow = c(1, 1))
+s <- summary(lm_full)
+c(R2 = s$r.squared, adj_R2 = s$adj.r.squared)
+```
+
+The residual plots show no obvious trend and a roughly constant spread, and the Q–Q plot is close to the diagonal. Overall the Gaussian assumptions look plausible at first sight. The fit, however, is only moderate: $R^2 \approx$ `r round(s$r.squared, 2)`. The global F-test strongly rejects the intercept-only model.
+
+**Influential observations.**
+
+```{r lm-influence, fig.height=7}
+influenceIndexPlot(lm_full, vars = c("Studentized", "hat", "Cook", "Bonf"), id = list(n = 3))
+outlierTest(lm_full)
+max(cooks.distance(lm_full))
+```
+
+A few counties are outliers in the Bonferroni sense. None has a Cook's distance close to 1, so we keep all observations at this stage.
+
+## 2.2 Variable selection
+
+**Stepwise AIC** in three directions (backward, forward and both):
+
+```{r lm-step}
+lm_null  <- lm(TARGET_deathRate ~ 1, data = train)
+scope    <- formula(lm_full)
+lm_back  <- step(lm_full, direction = "backward", trace = 0)
+lm_forw  <- step(lm_null, scope = scope, direction = "forward", trace = 0)
+lm_both  <- step(lm_null, scope = scope, direction = "both", trace = 0)
+
+sapply(list(full = lm_full, backward = lm_back, forward = lm_forw, both = lm_both),
+       function(m) c(n_vars = length(coef(m)) - 1, AIC = extractAIC(m)[2]))
+```
+
+**ANOVA-based selection.** We keep the covariates that are significant at 5% in a type I (sequential) ANOVA, and separately in a type II ANOVA:
+
+```{r lm-anova}
+keep_signif <- function(tab) {
+  p <- tab[, grep("^Pr", colnames(tab))]
+  setdiff(rownames(tab)[!is.na(p) & p < 0.05], "Residuals")
+}
+lm_anova1 <- lm(reformulate(keep_signif(anova(lm_full)),  "TARGET_deathRate"), data = train)
+lm_anova2 <- lm(reformulate(keep_signif(Anova(lm_full)),  "TARGET_deathRate"), data = train)
+
+sapply(list(backward = lm_back, typeI = lm_anova1, typeII = lm_anova2),
+       function(m) c(n_vars = length(coef(m)) - 1, AIC = extractAIC(m)[2]))
+```
+
+```{r lm-back-summary}
+formula(lm_back)
+summary(lm_back)$adj.r.squared
+```
+
+**Domain check.** Backward selection may have removed variables that we consider meaningful a priori. `studyPerCap` (cancer clinical trials per capita) is barely correlated with the other covariates, so if it was removed we add it back. We then test the resulting model `lm_final` against the full model with a nested F-test.
+
+```{r lm-final}
+lm_final <- if ("studyPerCap" %in% attr(terms(lm_back), "term.labels")) lm_back else
+  update(lm_back, . ~ . + studyPerCap)
+anova(lm_final, lm_full)
+```
+
+**Assumption tests on the selected model.**
+
+```{r lm-tests}
+shapiro.test(residuals(lm_final))
+ncvTest(lm_final)
+```
+
+Formal tests reject both normality (Shapiro–Wilk) and homoscedasticity (Breusch–Pagan), even though the residual plots looked reasonable. The heavy right tail and the variance that grows with the mean point towards a **Gamma GLM**.
+
+# 3. Gamma GLM
+
+## 3.1 Full model
+
+We use a Gamma family with its canonical **inverse link**, $1/\mu = X\beta$.
+
+```{r glm-full}
+glm_full <- glm(TARGET_deathRate ~ ., data = train, family = Gamma(link = "inverse"))
+par(mfrow = c(2, 2)); plot(glm_full); par(mfrow = c(1, 1))
+```
+
+## 3.2 Variable selection
+
+```{r glm-step}
+glm_null <- glm(TARGET_deathRate ~ 1, data = train, family = Gamma(link = "inverse"))
+glm_back <- step(glm_full, direction = "backward", trace = 0)
+glm_forw <- step(glm_null, scope = scope, direction = "forward", trace = 0)
+glm_both <- step(glm_null, scope = scope, direction = "both", trace = 0)
+glm_anova1 <- glm(reformulate(keep_signif(anova(glm_full, test = "F")), "TARGET_deathRate"),
+                  data = train, family = Gamma(link = "inverse"))
+glm_anova2 <- glm(reformulate(keep_signif(Anova(glm_full)), "TARGET_deathRate"),
+                  data = train, family = Gamma(link = "inverse"))
+
+sapply(list(full = glm_full, backward = glm_back, forward = glm_forw, both = glm_both,
+            typeI = glm_anova1, typeII = glm_anova2),
+       function(m) c(n_vars = length(coef(m)) - 1, AIC = AIC(m)))
+```
+
+The deviance test of the backward model against the full model does not reject the backward model:
+
+```{r glm-back-test}
+anova(glm_back, glm_full, test = "F")
+```
+
+**Pruning non-significant terms.** Some coefficients of the backward model may not be significant at 5%. Following the original analysis, we remove the least significant one, test the reduced model against the backward model, and repeat until every remaining term is significant.
+
+```{r glm-prune}
+glm_final <- glm_back
+repeat {
+  p <- summary(glm_final)$coefficients[-1, 4]
+  if (all(p < 0.05)) break
+  drop_var  <- names(which.max(p))
+  candidate <- update(glm_final, as.formula(paste(". ~ . -", drop_var)))
+  if (anova(candidate, glm_final, test = "F")$`Pr(>F)`[2] < 0.05) break
+  cat("dropped:", drop_var, "\n")
+  glm_final <- candidate
+}
+formula(glm_final)
+```
+
+## 3.3 Influential observations
+
+```{r glm-influence, fig.height=7}
+influenceIndexPlot(glm_final, vars = c("Studentized", "hat", "Cook"), id = list(n = 3))
+cd <- cooks.distance(glm_final)
+head(sort(cd, decreasing = TRUE), 3)
+```
+
+As a robustness check, we refit the final model without the most influential county (the one with the largest Cook's distance). Its test error is reported in the next section.
+
+```{r glm-robust}
+most_influential <- names(which.max(cd))
+most_influential
+glm_robust <- update(glm_final, data = train[rownames(train) != most_influential, ])
+```
+
+# 4. Out-of-sample comparison
+
+We compare the models by root-mean-squared error (RMSE) on the training set and on the held-out test set. Predictions are on the response scale.
+
+```{r compare}
+models <- list(
+  "LM full"                 = lm_full,
+  "LM backward"             = lm_back,
+  "LM final"                = lm_final,
+  "GLM Gamma full"          = glm_full,
+  "GLM Gamma backward"      = glm_back,
+  "GLM Gamma final"         = glm_final,
+  "GLM Gamma final (robust)" = glm_robust
+)
+results <- t(sapply(models, function(m) c(
+  n_vars     = length(coef(m)) - 1,
+  RMSE_train = rmse(predict(m, train, type = "response"), train$TARGET_deathRate),
+  RMSE_test  = rmse(predict(m, test,  type = "response"), test$TARGET_deathRate)
+)))
+kable(results, digits = 2)
+```
+
+```{r compare-plot, fig.height=4.5}
+pred_lm  <- predict(lm_final,  test)
+pred_glm <- predict(glm_final, test, type = "response")
+par(mfrow = c(1, 2))
+for (p in list(list(pred_lm, "LM final"), list(pred_glm, "Gamma GLM final"))) {
+  plot(p[[1]], test$TARGET_deathRate, pch = 16, cex = 0.5, col = rgb(0, 0, 0, 0.4),
+       xlab = "predicted", ylab = "observed", main = p[[2]])
+  abline(0, 1, col = "red", lwd = 2)
+}
+par(mfrow = c(1, 1))
+```
+
+# 5. Conclusions
+
+- **Selection works.** The selected models have about a third fewer covariates than the full model, with essentially the same test error. The selection removes redundant, collinear covariates without losing predictive power.
+- **The Gaussian model wins on prediction.** The Gamma GLM was motivated by the rejected normality and homoscedasticity tests, but it does not improve point predictions: its test RMSE is slightly *higher* (`r round(results["GLM Gamma final", "RMSE_test"], 2)` against `r round(results["LM final", "RMSE_test"], 2)`). A better-specified error distribution mainly pays off in inference (standard errors, prediction intervals), not in the conditional mean.
+- **A single county dominates the Gamma fit.** `r most_influential` has a Cook's distance of `r round(max(cd), 2)`. Removing it barely changes the test error. The refitted model's training RMSE goes up only because it is still scored on that county, which it no longer tries to fit.
+- **Explained variance is limited.** About half the variance remains unexplained, which suggests omitted variables (for example smoking or obesity rates, or regional effects) rather than a poor choice of model family.
+- **Limits.** Several covariates are near-duplicates (for example the coverage variables), so individual coefficients should not be interpreted causally. Stepwise selection on the same data also makes the reported p-values optimistic.
